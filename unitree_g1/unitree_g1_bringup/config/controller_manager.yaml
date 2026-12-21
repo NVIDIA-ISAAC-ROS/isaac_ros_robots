@@ -277,7 +277,6 @@ freeze_controller:
 inference_controller:
   ros__parameters:
     config_path: ""
-    decimation: 4
 
 # Safety Core Controller Configuration.
 # Note: blend_ratio stays at 0.0 until raised at runtime (see the deploy tutorial).
@@ -409,6 +408,22 @@ safety_controller_lower_body:
 
 safety_controller_upper_body:
   ros__parameters:
+    gravity_compensation_joints:
+      - left_shoulder_pitch_joint
+      - left_shoulder_roll_joint
+      - left_shoulder_yaw_joint
+      - left_elbow_joint
+      - left_wrist_roll_joint
+      - left_wrist_pitch_joint
+      - left_wrist_yaw_joint
+      - right_shoulder_pitch_joint
+      - right_shoulder_roll_joint
+      - right_shoulder_yaw_joint
+      - right_elbow_joint
+      - right_wrist_roll_joint
+      - right_wrist_pitch_joint
+      - right_wrist_yaw_joint
+    gravity_compensation_mode: "overwrite"
     blend_strategy: "interpolate"
     # All joints here are homed by default_position, so clamp all of them (incl. waist_yaw)
     # to avoid a snap from the measured angle at blend_ratio=0 activation.

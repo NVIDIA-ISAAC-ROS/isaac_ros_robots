@@ -6,8 +6,13 @@
 """Unit tests for Unitree G1 launch-file LEAPP config path logic."""
 
 import ast
+import copy
+import math
 from pathlib import Path
 from typing import Any
+
+import pytest
+import yaml
 
 
 BRINGUP_ROOT = Path(__file__).parents[1]
@@ -24,6 +29,7 @@ def _load_launch_function(launch_file_name, function_name):
     module = ast.Module(body=[function_def], type_ignores=[])
     ast.fix_missing_locations(module)
     namespace = {
+        "copy": copy,
         "Any": Any,
         "Path": Path,
         "get_package_share_directory": lambda package_name: f"/opt/ros/{package_name}",
@@ -335,3 +341,139 @@ def test_inference_graph_config_path_uses_group_config_when_override_empty():
     assert resolve_path(
         group_config, ""
     ) == "/opt/ros/policy_pkg/data/policy.yaml"
+
+
+def test_inference_params_apply_group_overrides():
+    inference_ros_params = _load_launch_function(
+        "unitree_g1_controller_manager.launch.py",
+        "_inference_ros_params",
+    )
+    inference_ros_params.__globals__["_topic_input_sources"] = _load_launch_function(
+        "unitree_g1_controller_manager.launch.py",
+        "_topic_input_sources",
+    )
+
+    params = inference_ros_params(
+        {"inference_controller_parameters": {"use_cpu": True}}, "/policy.yaml", "safety"
+    )
+
+    assert params["use_cpu"] is True
+    assert params["config_path"] == "/policy.yaml"
+    assert params["command_prefix"] == "safety"
+    assert "use_cpu" not in inference_ros_params({}, "/policy.yaml", None)
+    with pytest.raises(ValueError, match="config_path"):
+        inference_ros_params(
+            {"inference_controller_parameters": {"config_path": "/other.yaml"}},
+            "/policy.yaml",
+            None,
+        )
+
+
+def test_safety_params_apply_group_overrides():
+    safety_ros_params = _load_launch_function(
+        "unitree_g1_controller_manager.launch.py",
+        "_safety_ros_params",
+    )
+    overrides = {
+        "safety_controller": {
+            "gravity_compensation_mode": "blend",
+            "interpolate_max_velocity": {".*(shoulder|elbow|wrist|hand).*": 0.0},
+            "out_of_domain_detection": {"switch_timeout": 5.0},
+        },
+    }
+
+    group_config = {"blend_strategy": "interpolate", "safety_controller_parameters": overrides}
+    params = safety_ros_params(group_config, 0.0, ["inference_controller"], "safety_controller")
+    other_params = safety_ros_params(group_config, 1.0, [], "safety_controller")
+    upper_params = safety_ros_params(group_config, 0.0, [], "safety_controller_upper_body")
+
+    assert params["blend_ratio"] == 0.0
+    assert params["blend_strategy"] == "interpolate"
+    assert params["gravity_compensation_mode"] == "blend"
+    assert (
+        params["interpolate_max_velocity"]
+        == overrides["safety_controller"]["interpolate_max_velocity"]
+    )
+    assert params["out_of_domain_detection"] == {
+        "deactivate_controllers": ["inference_controller"],
+        "switch_timeout": 5.0,
+    }
+    assert upper_params == {"blend_ratio": 0.0, "blend_strategy": "interpolate"}
+    # Shared objects would be dumped as YAML aliases, which rcl rejects.
+    assert params["interpolate_max_velocity"] is not other_params["interpolate_max_velocity"]
+    assert safety_ros_params({}, 1.0, []) == {"blend_ratio": 1.0}
+
+
+def test_apple_start_pose_matches_upper_body_joints():
+    groups = yaml.safe_load((BRINGUP_ROOT / "config" / "controller_groups.yaml").read_text())
+    controllers = yaml.safe_load((BRINGUP_ROOT / "config" / "controller_manager.yaml").read_text())
+    pose = groups["gr00t_n17_apple_to_plate"]["safety_controller_parameters"][
+        "safety_controller_upper_body"
+    ]["default_position"]
+    upper_joints = controllers["safety_controller_upper_body"]["ros__parameters"]["joints"]
+    assert set(pose) == set(upper_joints)
+    assert all(isinstance(value, float) and math.isfinite(value) for value in pose.values())
+
+
+def test_merge_controller_params_replaces_maps_and_preserves_ood():
+    merge_params = _load_launch_function(
+        "unitree_g1_controller_manager.launch.py",
+        "_merge_controller_params",
+    )
+    base = {
+        "safety_controller_upper_body": {
+            "ros__parameters": {
+                "default_position": {
+                    ".*": 0.0,
+                    "left_elbow_joint": -0.349,
+                },
+                "interpolate_max_velocity": {".*": 0.75},
+                "out_of_domain_detection": {
+                    "emergency_controller": "freeze_controller",
+                    "switch_timeout": 2.0,
+                },
+            }
+        }
+    }
+    runtime = {
+        "safety_controller_upper_body": {
+            "ros__parameters": {
+                "default_position": {"waist_yaw_joint": -0.12},
+                "interpolate_max_velocity": {},
+                "out_of_domain_detection": {
+                    "deactivate_controllers": ["inference_controller"],
+                },
+            }
+        }
+    }
+
+    merged = merge_params(base, runtime)
+    upper = merged["safety_controller_upper_body"]["ros__parameters"]
+    assert upper["default_position"] == {"waist_yaw_joint": -0.12}
+    assert "interpolate_max_velocity" not in upper
+    assert upper["out_of_domain_detection"] == {
+        "emergency_controller": "freeze_controller",
+        "switch_timeout": 2.0,
+        "deactivate_controllers": ["inference_controller"],
+    }
+
+
+def test_reference_motion_tracking_routes_all_trajectory_kinds_to_the_player():
+    groups = yaml.safe_load((BRINGUP_ROOT / "config" / "controller_groups.yaml").read_text())
+    group = groups["reference_motion_tracking"]
+    trajectory_kinds = {
+        "command/joint/position",
+        "command/joint/velocity",
+        "command/body/position",
+        "command/body/rotation",
+        "command/body/linear_velocity",
+        "command/body/angular_velocity",
+    }
+
+    assert group["source_to_topic"] == {
+        kind: "/reference_motion_node/trajectory" for kind in trajectory_kinds
+    }
+    assert group["source_message_type"] == {
+        kind: "isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory"
+        for kind in trajectory_kinds
+    }
