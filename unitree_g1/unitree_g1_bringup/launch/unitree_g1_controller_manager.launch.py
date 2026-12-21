@@ -18,6 +18,7 @@
 
 """Unified launch file for Unitree G1 robot - supports both MuJoCo and real hardware."""
 
+import copy
 from pathlib import Path
 import subprocess
 import tempfile
@@ -184,6 +185,101 @@ def _auto_start_safety_blend_ratio(context: LaunchContext) -> bool:
         'auto_start_safety_blend_ratio',
         default_value=False,
     )
+
+
+def _inference_ros_params(
+    group_config: dict[str, Any],
+    config_path: str,
+    command_prefix: str | None,
+) -> dict[str, Any]:
+    """Return inference_controller parameters for a controller group."""
+    overrides = group_config.get('inference_controller_parameters', {})
+    launch_owned = {
+        'config_path', 'command_suffix', 'source_message_type', 'source_to_topic',
+        'topic_input_sources', 'command_prefix',
+    } & overrides.keys()
+    if launch_owned:
+        raise ValueError(
+            f'inference_controller_parameters cannot set {sorted(launch_owned)}; '
+            'use the group keys or launch arguments instead')
+    params: dict[str, Any] = {'config_path': config_path}
+    for key in ('command_suffix', 'source_message_type'):
+        if group_config.get(key):
+            params[key] = group_config[key]
+    topic_input_sources = _topic_input_sources(group_config)
+    if topic_input_sources:
+        params['source_to_topic'] = group_config['source_to_topic']
+        params['topic_input_sources'] = topic_input_sources
+    if command_prefix:
+        params['command_prefix'] = command_prefix
+    params.update(copy.deepcopy(overrides))
+    return params
+
+
+def _safety_ros_params(
+    group_config: dict[str, Any],
+    blend_ratio: float,
+    emergency_deactivate_controllers: list[str],
+    controller_name: str = 'safety_controller',
+) -> dict[str, Any]:
+    """Return the runtime parameters of a safety controller for a controller group."""
+    params: dict[str, Any] = {'blend_ratio': blend_ratio}
+    if group_config.get('blend_strategy'):
+        params['blend_strategy'] = group_config['blend_strategy']
+    if emergency_deactivate_controllers:
+        # Compute this once from the startup controller set. ROS Jazzy's FORCE_AUTO does
+        # not auto-deactivate conflicting controllers, so safety_controller explicitly
+        # deactivates the startup chain before activating freeze_controller.
+        # TODO(lgulich): Remove this functionality after moving to ROS Kilted or newer.
+        params['out_of_domain_detection'] = {
+            'deactivate_controllers': list(emergency_deactivate_controllers),
+        }
+    # Groups can override safety controller parameters per controller name (e.g.
+    # safety_controller, safety_controller_lower_body, safety_controller_upper_body).
+    # Copy them so the dumped params file has no YAML aliases, which rcl cannot parse.
+    controller_overrides = group_config.get('safety_controller_parameters', {}).get(
+        controller_name, {}
+    )
+    for key, value in copy.deepcopy(controller_overrides).items():
+        if (
+            key == 'out_of_domain_detection'
+            and isinstance(value, dict)
+            and value
+            and isinstance(params.get(key), dict)
+        ):
+            params[key].update(value)
+        else:
+            params[key] = value
+    return params
+
+
+def _merge_controller_params(
+    base_config: dict[str, Any],
+    runtime_params: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Merge runtime overrides into the base controller_manager config.
+
+    Map-valued overrides replace the base map completely (and an empty map ``{}``
+    clears the inherited parameter, since rcl rejects empty YAML maps), avoiding
+    stale key bleed-through when ROS 2 merges separate parameter files. The
+    ``out_of_domain_detection`` struct merges its sub-keys into the base entry.
+    """
+    merged = copy.deepcopy(base_config)
+    for node_name, node_entry in runtime_params.items():
+        target = merged.setdefault(node_name, {}).setdefault('ros__parameters', {})
+        for key, value in node_entry.get('ros__parameters', {}).items():
+            if value == {}:
+                target.pop(key, None)
+            elif (
+                key == 'out_of_domain_detection'
+                and isinstance(value, dict)
+                and isinstance(target.get(key), dict)
+            ):
+                target[key].update(copy.deepcopy(value))
+            else:
+                target[key] = copy.deepcopy(value)
+    return merged
 
 
 def _startup_safety_blend_controllers(active_controllers: list[str]) -> list[str]:
@@ -525,20 +621,8 @@ def launch_setup(context: LaunchContext) -> list[Any]:
     lower_body_prefix = group_config.get('command_prefix_lower_body', single_prefix)
     upper_body_prefix = group_config.get('command_prefix_upper_body', single_prefix)
 
-    # Build inference controller parameters from group config.
-    inference_ros_params = {
-        'config_path': inference_controller_config_path,
-        'decimation': 4,  # TODO(lgulich): do not hardcode decimation
-    }
-    for key in ('command_suffix',):
-        if group_config.get(key):
-            inference_ros_params[key] = group_config[key]
-    topic_input_sources = _topic_input_sources(group_config)
-    if topic_input_sources:
-        inference_ros_params['source_to_topic'] = group_config['source_to_topic']
-        inference_ros_params['topic_input_sources'] = topic_input_sources
-    if lower_body_prefix:
-        inference_ros_params['command_prefix'] = lower_body_prefix
+    inference_ros_params = _inference_ros_params(
+        group_config, inference_controller_config_path, lower_body_prefix)
 
     cmd_vel_topic = context.launch_configurations.get('cmd_vel_topic', '')
     if cmd_vel_topic:
@@ -569,19 +653,10 @@ def launch_setup(context: LaunchContext) -> list[Any]:
             ]
         )
 
-    def safety_ros_params(blend_ratio: float) -> dict[str, Any]:
-        params: dict[str, Any] = {'blend_ratio': blend_ratio}
-        if group_config.get('blend_strategy'):
-            params['blend_strategy'] = group_config['blend_strategy']
-        if emergency_deactivate_controllers:
-            # Compute this once from the startup controller set. ROS Jazzy's FORCE_AUTO does
-            # not auto-deactivate conflicting controllers, so safety_controller explicitly
-            # deactivates the startup chain before activating freeze_controller.
-            # TODO(lgulich): Remove this functionality after moving to ROS Kilted or newer.
-            params['out_of_domain_detection'] = {
-                'deactivate_controllers': list(emergency_deactivate_controllers),
-            }
-        return params
+    def safety_ros_params(controller_name: str, blend_ratio: float) -> dict[str, Any]:
+        return _safety_ros_params(
+            group_config, blend_ratio, emergency_deactivate_controllers, controller_name
+        )
 
     safety_blend_ratio = 0.0
 
@@ -597,13 +672,17 @@ def launch_setup(context: LaunchContext) -> list[Any]:
             'ros__parameters': inference_ros_params,
         },
         'safety_controller': {
-            'ros__parameters': safety_ros_params(safety_blend_ratio),
+            'ros__parameters': safety_ros_params('safety_controller', safety_blend_ratio),
         },
         'safety_controller_lower_body': {
-            'ros__parameters': safety_ros_params(safety_blend_ratio),
+            'ros__parameters': safety_ros_params(
+                'safety_controller_lower_body', safety_blend_ratio
+            ),
         },
         'safety_controller_upper_body': {
-            'ros__parameters': safety_ros_params(upper_body_blend_ratio),
+            'ros__parameters': safety_ros_params(
+                'safety_controller_upper_body', upper_body_blend_ratio
+            ),
         },
     }
 
@@ -651,36 +730,44 @@ def launch_setup(context: LaunchContext) -> list[Any]:
             ik_ros_params['pose_topic'] = ik_reference_pose_topic
         runtime_params['ik_controller'] = {'ros__parameters': ik_ros_params}
 
+    # Gravity compensation also applies to split-body groups without IK.
+    for prefix in {single_prefix, lower_body_prefix, upper_body_prefix} - {None, ''}:
         safety_gravity_params = {
             'gravity_compensation_urdf_path': str(
-                Path(description_share) / 'urdf/g1_29dof_with_hand_rev_1_0_fixed.urdf'
+                description_pkg_share / 'urdf/g1_29dof_with_hand_rev_1_0_fixed.urdf'
             ),
         }
-        runtime_params.setdefault('safety_controller', {}).setdefault(
+        runtime_params.setdefault(prefix, {}).setdefault(
             'ros__parameters', {}
         ).update(safety_gravity_params)
+    with open(controller_config_path, 'r', encoding='utf-8') as f:
+        base_controller_config = yaml.safe_load(f) or {}
+    merged_controller_params = _merge_controller_params(
+        base_controller_config, runtime_params
+    )
     runtime_params_file = tempfile.NamedTemporaryFile(
         mode='w', suffix='.yaml', delete=False
     )
-    yaml.dump(runtime_params, runtime_params_file)
+    yaml.safe_dump(merged_controller_params, runtime_params_file, sort_keys=False)
     runtime_params_file.close()
 
     # Build parameter list for controller manager.
-    # runtime_params_file is loaded AFTER the base config so its values take precedence.
+    # Base controller_manager.yaml and runtime overrides are merged into a single
+    # YAML file so map-valued overrides (e.g. default_position) replace base maps
+    # cleanly instead of merging stale keys.
     controller_params = [
         robot_description,
         {
             'use_sim_time': hardware_type in ('mujoco', 'isaacsim'),
             'mujoco.lockstep': hardware_type == 'mujoco',
         },
-        controller_config_path,
         runtime_params_file.name,
     ]
 
     # Add MuJoCo-specific PID parameters
     mujoco_pid_config = hw_config.get('mujoco_pid_config')
     if mujoco_pid_config:
-        controller_params.insert(3, mujoco_pid_config)
+        controller_params.insert(2, mujoco_pid_config)
 
     # ROS 2 Lyrical spawners require controller parameter files explicitly.
     # Keep hardware PID YAML on ros2_control_node only.
@@ -690,10 +777,10 @@ def launch_setup(context: LaunchContext) -> list[Any]:
     )
 
     # Controller manager node (package varies by hardware type).
-    # When CUDA MPS is active, limit this process to 20% of GPU threads so the
-    # ros2_control policy gets predictable low-latency inference while any
-    # companion inference graph uses the remaining 80%. The env var is ignored
-    # when MPS is not running.
+    # When CUDA MPS is active, limit this process to 20% of GPU threads so a
+    # ros2_control policy on the GPU gets predictable low-latency inference while
+    # any companion inference graph uses the remaining 80%. Policies on the CPU
+    # (use_cpu) are not affected. The env var is ignored when MPS is not running.
     controller_manager_node = Node(
         package=hw_config['controller_manager_package'],
         executable='ros2_control_node',
@@ -747,6 +834,8 @@ def launch_setup(context: LaunchContext) -> list[Any]:
                 'motion_file_path': LaunchConfiguration('motion_file_path'),
                 'loop': True,
                 'publish_rate': 50.0,
+                # Trajectories carry absolute stamps; match the controllers' clock.
+                'use_sim_time': hardware_type in ('mujoco', 'isaacsim'),
                 'world_frame_id': 'world',
                 'robot_root_frame_id': 'pelvis',
                 'tf_prefix': 'reference_motion',

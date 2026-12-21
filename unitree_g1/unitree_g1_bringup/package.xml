@@ -20,7 +20,7 @@ limitations under the License.
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>unitree_g1_bringup</name>
-  <version>5.1.0</version>
+  <version>5.2.0</version>
   <description>Launch files and configurations for bringing up Unitree G1 robot</description>
   <maintainer email="isaac-ros-maintainers@nvidia.com">Isaac ROS Maintainers</maintainer>
   <license>Apache-2.0</license>
@@ -64,6 +64,7 @@ limitations under the License.
   <test_depend>launch_testing_ament_cmake</test_depend>
   <test_depend>launch_testing</test_depend>
   <test_depend>python3-pytest</test_depend>
+  <test_depend>python3-yaml</test_depend>
   <test_depend>controller_manager_msgs</test_depend>
   <test_depend>mujoco_ros2_control</test_depend>
   <test_depend>isaac_ros_deploy_converters</test_depend>

@@ -11,6 +11,8 @@ agile_velocity:
     command/body/velocity: /cmd_vel
   command_prefix: safety_controller
   command_suffix: _raw
+  inference_controller_parameters:
+    use_cpu: true
   controllers:
     - safety_controller
     - inference_controller
@@ -25,11 +27,45 @@ agile_velocity_with_ik:
   command_prefix: safety_controller
   command_suffix: _raw
   blend_strategy: interpolate
+  inference_controller_parameters:
+    use_cpu: true
   controllers:
     - safety_controller
     - inference_controller
     - ik_controller
     - fingers_forward_joint_command_controller
+
+# Tracking policies that follow the reference motion of reference_motion_ros. No bundle ships
+# in tree: launch with inference_controller_config_path:=<bundle>.yaml and
+# use_reference_motion:=true. Policy inputs of all reference trajectory kinds sample the
+# player's trajectory.
+reference_motion_tracking:
+  source_to_topic:
+    command/joint/position: /reference_motion_node/trajectory
+    command/joint/velocity: /reference_motion_node/trajectory
+    command/body/position: /reference_motion_node/trajectory
+    command/body/rotation: /reference_motion_node/trajectory
+    command/body/linear_velocity: /reference_motion_node/trajectory
+    command/body/angular_velocity: /reference_motion_node/trajectory
+  source_message_type:
+    command/joint/position: isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory
+    command/joint/velocity: isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory
+    command/body/position: isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory
+    command/body/rotation: isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory
+    command/body/linear_velocity: isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory
+    command/body/angular_velocity: isaac_ros_deploy_interfaces/msg/ReferenceMotionTrajectory
+  command_prefix: safety_controller
+  command_suffix: _raw
+  # Whole-body policies command the arms themselves: no arm velocity limit (0.0 is
+  # unconstrained) and no gravity compensation once the policy is fully blended in.
+  safety_controller_parameters:
+    safety_controller:
+      gravity_compensation_mode: blend
+      interpolate_max_velocity:
+        ".*(shoulder|elbow|wrist|hand).*": 0.0
+  controllers:
+    - safety_controller
+    - inference_controller
 
 # Direct parameter-driven impedance control for the full G1, including both
 # Dex3 hands. Launch with use_joint_command_broadcaster:=false because this
@@ -52,6 +88,41 @@ gr00t_n17_apple_to_plate:
   command_prefix_lower_body: safety_controller_lower_body
   command_prefix_upper_body: safety_controller_upper_body
   command_suffix: _raw
+  inference_controller_parameters:
+    use_cpu: true
+  # These joint positions were validated to be in domain for the default apple to plate policy.
+  safety_controller_parameters:
+    safety_controller_upper_body:
+      default_position:
+        waist_yaw_joint: -0.12295315
+        left_shoulder_pitch_joint: -0.39079365
+        left_shoulder_roll_joint: 0.81807834
+        left_shoulder_yaw_joint: 0.61325628
+        left_elbow_joint: 1.00245643
+        left_wrist_roll_joint: -0.29446429
+        left_wrist_pitch_joint: -0.67389315
+        left_wrist_yaw_joint: -0.20674995
+        right_shoulder_pitch_joint: -0.75310099
+        right_shoulder_roll_joint: -0.59251124
+        right_shoulder_yaw_joint: 0.15420119
+        right_elbow_joint: 1.13932836
+        right_wrist_roll_joint: -0.37300900
+        right_wrist_pitch_joint: 0.05594428
+        right_wrist_yaw_joint: -0.10457896
+        left_hand_thumb_0_joint: 0.07435418
+        left_hand_thumb_1_joint: 0.06502502
+        left_hand_thumb_2_joint: 0.06386647
+        left_hand_middle_0_joint: -0.05821186
+        left_hand_middle_1_joint: -0.05247016
+        left_hand_index_0_joint: -0.05514588
+        left_hand_index_1_joint: -0.05593262
+        right_hand_thumb_0_joint: -0.02231423
+        right_hand_thumb_1_joint: 0.04965778
+        right_hand_thumb_2_joint: -0.05765994
+        right_hand_middle_0_joint: 0.08277238
+        right_hand_middle_1_joint: 0.07042193
+        right_hand_index_0_joint: 0.07857947
+        right_hand_index_1_joint: 0.04792805
   controllers:
     - safety_controller_lower_body
     - safety_controller_upper_body
